@@ -39,9 +39,13 @@ class Settings:
     excluded_channels: str = ""  # one channel ID per line
     dry_run: bool = True  # Safe on first launch: no API writes
     retention_days: int = 29  # YouTube API Data retention upper bound: 30 days
+    auto_start_on_launch: bool = True  # One discovery attempt at launch
+    auto_start_real_moderation: bool = False  # Explicit opt-in to unattended API writes
     daily_quota_limit: int = 10000  # Set to the actual Cloud project daily limit
 
     def validate(self) -> None:
+        if type(self.auto_start_on_launch) is not bool or type(self.auto_start_real_moderation) is not bool:
+            raise ValueError("起動時の自動監視設定はtrue/falseで指定してください。")
         if not 1 <= self.daily_quota_limit <= 100000000:
             raise ValueError("クォータ上限は1～100,000,000ユニットにしてください。")
         if self.fetch_mode not in ("stream", "poll"):

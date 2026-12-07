@@ -1,4 +1,4 @@
-# LiveChatGuard v0.5.0 — PyInstaller Windows リリース手順
+# LiveChatGuard v0.6.0 — PyInstaller Windows リリース手順
 
 この3つのファイルを `C:\LiveChatGuard\`（`pyproject.toml` がある場所）にコピーします。
 
@@ -40,11 +40,11 @@ cd C:\LiveChatGuard
 
 ## GitHub Releases
 
-1. `dist\LiveChatGuard_v0.5.0_Windows_onedir.zip` があることを確認します。
+1. `dist\LiveChatGuard_v0.6.0_Windows_onedir.zip` があることを確認します。
 2. [GitHub Releases](https://github.com/do811/LiveChatGuard/releases) → **Draft a new release**。
-3. タグを例として `v0.5.0`、説明文に機能と既知の制限を記載します。
+3. タグを例として `v0.6.0`、説明文に機能と既知の制限を記載します。
 4. **Attach binaries** に生成したZIPを追加して公開します。
 
 GitHubの自動生成する **Source code (zip)** はPythonソースであり、実行可能なWindows版とは別です。
 
-**注意:** 現在GitHubに公開されているソースがローカルのv0.5.0より古い場合、リリース前にバージョンを揃えてください。
+**注意:** 現在GitHubに公開されているソースがローカルのv0.6.0より古い場合、リリース前にバージョンを揃えてください。

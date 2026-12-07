@@ -18,5 +18,7 @@
   "fetch_mode": "stream",
   "delete_messages_after_permanent_ban": true,
   "max_cleanup_messages": 0,
-  "daily_quota_limit": 10000
+  "daily_quota_limit": 10000,
+  "auto_start_on_launch": true,
+  "auto_start_real_moderation": false
 }

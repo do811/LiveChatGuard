@@ -14,8 +14,9 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from . import __version__
 from .auth import disconnect_google
-from .diagnostics import get_logger, log_path, safe_error_detail
+from .diagnostics import (get_logger, active_log_path, logging_fallback_notice, safe_error_detail)
 from .quota import QuotaLedger, oauth_project_key
 from .settings import Settings, data_dir, load_settings, save_settings
 from .storage import History, user_txt
@@ -47,8 +48,12 @@ class MainWindow(QMainWindow):
         self.unban_job: BanLiftThread | None = None
         self.broadcasts: list[dict] = []
         self.selected_channel_id = ""
+        self._closing = False
+        self._fetch_in_progress = False
+        self._startup_attempted = False
+        self._startup_settings: Settings | None = None
 
-        self.setWindowTitle("LiveChat Guard v0.4.0")
+        self.setWindowTitle(f"LiveChat Guard v{__version__}")
         self.resize(1050, 740)
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
@@ -62,6 +67,8 @@ class MainWindow(QMainWindow):
         self.timer.setInterval(2500)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
+        # Run only once, after the Qt event loop starts. No idle polling.
+        QTimer.singleShot(0, self._auto_startup)
 
     def _dashboard(self) -> QWidget:
         page = QWidget()
@@ -81,6 +88,7 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         self.start_button = QPushButton("▶ 監視開始")
         self.start_button.clicked.connect(self._start)
+        self.start_button.setEnabled(False)
         self.stop_button = QPushButton("■ 監視停止")
         self.stop_button.clicked.connect(self._stop)
         self.stop_button.setEnabled(False)
@@ -95,6 +103,10 @@ class MainWindow(QMainWindow):
         diagnostic_row.addWidget(diagnostic_button)
         diagnostic_row.addWidget(QLabel("APIエラー・切断・再接続をローカルに記録します（認証トークンやコメント本文は記録しません）"))
         layout.addLayout(diagnostic_row)
+        self.log_location_label = QLabel(f"ログ保存先: {active_log_path()}")
+        self.log_location_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.log_location_label.setWordWrap(True)
+        layout.addWidget(self.log_location_label)
 
         quota_group = QGroupBox("YouTube API クォータ（このアプリの推定値）")
         quota_layout = QVBoxLayout(quota_group)
@@ -184,7 +196,13 @@ class MainWindow(QMainWindow):
         self.dry_run = QCheckBox("テストモード（警告送信・BAN・BAN解除・コメント削除を実行しない）")
         self.dry_run.setChecked(self.saved.dry_run)
         self.dry_run.toggled.connect(self._update_unban_button)
-        for checkbox in (self.chat_warning, self.auto_cleanup, self.exclude_mod, self.exclude_members, self.dry_run):
+        self.auto_start = QCheckBox("起動時に配信一覧を取得し、1件なら自動監視開始")
+        self.auto_start.setChecked(self.saved.auto_start_on_launch)
+        self.auto_real = QCheckBox("実BAN有効時も確認なしで起動時の自動監視を開始（実際にBAN・削除します）")
+        self.auto_real.setChecked(self.saved.auto_start_real_moderation)
+        self.auto_real.setEnabled(self.auto_start.isChecked())
+        self.auto_start.toggled.connect(self.auto_real.setEnabled)
+        for checkbox in (self.chat_warning, self.auto_cleanup, self.exclude_mod, self.exclude_members, self.dry_run, self.auto_start, self.auto_real):
             layout.addWidget(checkbox)
 
         exempt_row = QHBoxLayout()
@@ -207,10 +225,10 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         self.login_button = QPushButton("Googleアカウントで認証")
         self.login_button.clicked.connect(self._login)
-        disconnect = QPushButton("保存した認証を削除")
-        disconnect.clicked.connect(self._disconnect)
+        self.disconnect_button = QPushButton("保存した認証を削除")
+        self.disconnect_button.clicked.connect(self._disconnect)
         buttons.addWidget(self.login_button)
-        buttons.addWidget(disconnect)
+        buttons.addWidget(self.disconnect_button)
         oauth_layout.addLayout(buttons)
         layout.addWidget(oauth)
         save = QPushButton("設定を保存")
@@ -289,6 +307,8 @@ class MainWindow(QMainWindow):
             excluded_channels=self.exclusions.toPlainText().strip(),
             dry_run=self.dry_run.isChecked(), retention_days=self.retention.value(),
             daily_quota_limit=self.quota_limit_spin.value(),
+            auto_start_on_launch=self.auto_start.isChecked(),
+            auto_start_real_moderation=self.auto_real.isChecked(),
         )
         result.validate()
         return result
@@ -348,18 +368,38 @@ class MainWindow(QMainWindow):
             self.client_path.setText(path)
 
     def _login(self) -> None:
+        if self._closing or self._fetch_in_progress or (self.monitor is not None and self.monitor.isRunning()):
+            return
+        if self.unban_job is not None and self.unban_job.isRunning():
+            return
         if not self._save_settings():
             return
         if self.auth_job is not None and self.auth_job.isRunning():
             return
         self.login_button.setEnabled(False)
+        self.disconnect_button.setEnabled(False)
+        self.fetch_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.broadcasts = []
+        self.broadcast_combo.clear()
         self.auth_job = AuthThread(self.saved.client_secrets_path)
         self.auth_job.completed.connect(lambda: self.connection.setText("認証成功。配信一覧を取得してください。"))
         self.auth_job.failed.connect(lambda error: QMessageBox.warning(self, "Google認証失敗", error))
-        self.auth_job.finished.connect(lambda: self.login_button.setEnabled(True))
+        self.auth_job.finished.connect(self._auth_finished)
         self.auth_job.start()
+        self._update_unban_button()
+
+    def _auth_finished(self) -> None:
+        if self._closing:
+            return
+        self.login_button.setEnabled(True)
+        self.disconnect_button.setEnabled(True)
+        self.fetch_button.setEnabled(True)
+        self._update_unban_button()
 
     def _disconnect(self) -> None:
+        if self._closing or self._fetch_in_progress or (self.auth_job is not None and self.auth_job.isRunning()):
+            return
         if (self.monitor is not None and self.monitor.isRunning()) or (
                 self.unban_job is not None and self.unban_job.isRunning()):
             QMessageBox.warning(self, "API操作中", "監視・BAN解除が終わってから認証を削除してください。")
@@ -369,41 +409,106 @@ class MainWindow(QMainWindow):
             self.connection.setText("保存した認証を削除しました。")
             self.broadcast_combo.clear()
             self.broadcasts = []
+            self.start_button.setEnabled(False)
         except Exception as exc:
             QMessageBox.warning(self, "認証削除失敗", str(exc))
 
-    def _fetch_broadcasts(self) -> None:
-        if self.broadcast_job is not None and self.broadcast_job.isRunning():
+    def _auto_startup(self) -> None:
+        if self._closing or self._startup_attempted:
             return
+        self._startup_attempted = True
+        if self.saved.auto_start_on_launch:
+            self._fetch_broadcasts(automatic=True)
+
+    def _fetch_broadcasts(self, automatic: bool = False) -> None:
+        if self._closing or self._fetch_in_progress:
+            return
+        if any(job is not None and job.isRunning() for job in
+               (self.monitor, self.auth_job, self.unban_job, self.broadcast_job)):
+            return
+        self._fetch_in_progress = True
+        self._startup_settings = self.saved if automatic else None
         self.fetch_button.setEnabled(False)
-        self.connection.setText("配信一覧を取得中…")
+        self.start_button.setEnabled(False)
+        self.login_button.setEnabled(False)
+        self.disconnect_button.setEnabled(False)
+        self.broadcasts = []
+        self.broadcast_combo.clear()
+        self._update_unban_button()
+        self.connection.setText("起動時の配信一覧を自動取得中…" if automatic else "配信一覧を取得中…")
+        get_logger().info("broadcast_fetch_start automatic=%s", automatic)
         self.broadcast_job = BroadcastThread()
         self.broadcast_job.completed.connect(self._set_broadcasts)
-        self.broadcast_job.failed.connect(lambda error: self.connection.setText(f"取得失敗: {error}"))
-        self.broadcast_job.finished.connect(lambda: self.fetch_button.setEnabled(True))
+        self.broadcast_job.failed.connect(self._broadcast_fetch_failed)
+        self.broadcast_job.finished.connect(self._broadcast_fetch_finished)
         self.broadcast_job.start()
 
     def _set_broadcasts(self, broadcasts: list[dict]) -> None:
+        if self._closing:
+            return
         self.broadcasts = broadcasts
         self.broadcast_combo.clear()
         for stream in broadcasts:
             self.broadcast_combo.addItem(f"{stream['title']} ({stream['id']})", stream)
         self.connection.setText(f"ライブ配信が {len(broadcasts)} 件見つかりました。"
-                                if broadcasts else "ライブ配信が見つかりません。YouTube側の配信状態をご確認ください。")
+                                if broadcasts else "ライブ配信が見つかりません。配信開始後に一覧を再取得してください。")
 
-    def _start(self) -> None:
+    def _broadcast_fetch_failed(self, error: str) -> None:
+        self._startup_settings = None
+        if self._closing:
+            return
+        self.broadcasts = []
+        self.broadcast_combo.clear()
+        self.connection.setText(f"取得失敗: {error}")
+
+    def _broadcast_fetch_finished(self) -> None:
+        self._fetch_in_progress = False
+        startup = self._startup_settings
+        self._startup_settings = None  # Consume the request even on failure; never retry automatically.
+        if self._closing:
+            return
+        self.fetch_button.setEnabled(True)
+        self.login_button.setEnabled(True)
+        self.disconnect_button.setEnabled(True)
+        self.start_button.setEnabled(bool(self.broadcasts))
+        self._update_unban_button()
+        if startup is None:
+            return
+        if len(self.broadcasts) != 1:
+            if self.broadcasts:
+                self.connection.setText("複数の配信が見つかりました。対象を選択して監視を開始してください。")
+            get_logger().info("startup_monitor_skipped broadcast_count=%d", len(self.broadcasts))
+            return
+        # Do not use changed or unsaved moderation settings for an unattended start.
+        try:
+            unchanged = startup == self.saved == self._collect()
+        except ValueError:
+            unchanged = False
+        if not unchanged or not self.saved.auto_start_on_launch:
+            self.connection.setText("設定が変更されたため、自動監視を中止しました。手動で開始してください。")
+            return
+        self.broadcast_combo.setCurrentIndex(0)
+        self._start(automatic=True)
+
+    def _start(self, automatic: bool = False) -> None:
+        if self._closing or self._fetch_in_progress:
+            return
         if self.monitor is not None and self.monitor.isRunning():
+            return
+        if self.auth_job is not None and self.auth_job.isRunning():
             return
         if self.unban_job is not None and self.unban_job.isRunning():
             QMessageBox.information(self, "BAN解除中", "BAN解除の終了後に監視を開始してください。")
             return
-        if not self._save_settings():
+        if not automatic and not self._save_settings():
             return
         broadcast = self.broadcast_combo.currentData()
         if not isinstance(broadcast, dict):
             QMessageBox.warning(self, "配信未選択", "先に配信一覧を取得して対象の配信を選択してください。")
             return
-        if not self.saved.dry_run:
+        if automatic and (not self.saved.auto_start_on_launch or len(self.broadcasts) != 1):
+            return
+        if not self.saved.dry_run and not (automatic and self.saved.auto_start_real_moderation):
             answer = QMessageBox.question(
                 self, "実制限の確認",
                 "テストモードがOFFです。違反が発生すると実際にYouTubeへ警告・BAN操作を送信します。\n"
@@ -411,12 +516,17 @@ class MainWindow(QMainWindow):
                    + f"削除上限：{'全件（無制限）' if self.saved.max_cleanup_messages == 0 else str(self.saved.max_cleanup_messages) + '件'}。"
                    + "1件20ユニットを消費し、元に戻せません。\n"
                    if self.saved.delete_messages_after_permanent_ban else "")
-                + f"モード: {self.mode.currentText()}\n続行しますか？",
+                + f"対象配信: {broadcast['title']}\nモード: {self.mode.currentText()}\n続行しますか？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
+                if automatic:
+                    self.connection.setText("実制限の確認がキャンセルされました。監視は停止中です。")
                 return
+        if self._closing:
+            return
+        get_logger().info("monitor_start automatic=%s dry_run=%s", automatic, self.saved.dry_run)
         self.monitor = MonitorThread(self.saved, self.db_path, broadcast)
         self.monitor.notification.connect(self._receive_event)
         self.monitor.status.connect(self.monitor_state.setText)
@@ -428,6 +538,8 @@ class MainWindow(QMainWindow):
         self.fetch_button.setEnabled(False)
         self.monitor_state.setText("接続中…" + ("（テストモード）" if self.saved.dry_run else "（実制限有効）"))
         self.monitor.start()
+        if automatic:
+            self.connection.setText("起動時に配信を自動選択しました。" + ("（テストモード）" if self.saved.dry_run else "（実制限有効）"))
         self._update_unban_button()
 
     def _stop(self) -> None:
@@ -437,15 +549,17 @@ class MainWindow(QMainWindow):
             self.stop_button.setEnabled(False)
 
     def _monitor_finished(self) -> None:
-        self.start_button.setEnabled(True)
+        if self._closing:
+            return
+        self.start_button.setEnabled(bool(self.broadcasts))
         self.stop_button.setEnabled(False)
         self.fetch_button.setEnabled(True)
         self._update_unban_button()
 
     def _open_diagnostic_logs(self) -> None:
-        folder = log_path().parent
-        folder.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        folder = active_log_path().parent
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            QMessageBox.warning(self, "ログフォルダを開けません", str(folder))
 
     def _worker_notice(self, detail: str) -> None:
         self._receive_event({"label": "接続通知", "name": "システム", "detail": detail})
@@ -515,7 +629,9 @@ class MainWindow(QMainWindow):
         if not self.selected_channel_id:
             self.unban_button.setEnabled(False)
             return
-        if ((self.monitor is not None and self.monitor.isRunning()) or
+        if (self._closing or self._fetch_in_progress or
+                (self.auth_job is not None and self.auth_job.isRunning()) or
+                (self.monitor is not None and self.monitor.isRunning()) or
                 (self.unban_job is not None and self.unban_job.isRunning())):
             self.unban_button.setEnabled(False)
             return
@@ -534,6 +650,8 @@ class MainWindow(QMainWindow):
             self.unban_button.setToolTip("")
 
     def _release_ban(self) -> None:
+        if self._closing or self._fetch_in_progress or (self.auth_job is not None and self.auth_job.isRunning()):
+            return
         if not self.selected_channel_id:
             return
         if self.saved.dry_run or self.dry_run.isChecked():
@@ -587,7 +705,8 @@ class MainWindow(QMainWindow):
         self._refresh_quota()
 
     def _unban_finished(self) -> None:
-        self.start_button.setEnabled(self.monitor is None or not self.monitor.isRunning())
+        self.start_button.setEnabled(bool(self.broadcasts) and not self._fetch_in_progress and
+                                     (self.monitor is None or not self.monitor.isRunning()))
         self._refresh_history_users()
         self._update_unban_button()
         self._refresh_quota()
@@ -637,6 +756,8 @@ class MainWindow(QMainWindow):
         self._refresh_history_users()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        self._closing = True
+        self._startup_settings = None
         if self.monitor is not None and self.monitor.isRunning():
             self.monitor.stop()
             # APIs have network timeouts; do not destroy a running Qt thread.
@@ -650,7 +771,15 @@ class MainWindow(QMainWindow):
 def main() -> None:
     import sys
 
-    logger = get_logger()
+    app = QApplication([])
+    app.setApplicationName("LiveChatGuard")
+    try:
+        logger = get_logger()
+    except OSError as exc:
+        QMessageBox.critical(None, "ログ保存先エラー",
+                             "実行フォルダと代替フォルダの両方にログを保存できません。"
+                             f"\n書き込み権限を確認してください。\n{exc}")
+        return
     old_hook = sys.excepthook
 
     def log_uncaught(exc_type, exc_value, exc_traceback):
@@ -658,8 +787,6 @@ def main() -> None:
         old_hook(exc_type, exc_value, exc_traceback)
 
     sys.excepthook = log_uncaught
-    app = QApplication([])
-    app.setApplicationName("LiveChatGuard")
     try:
         window = MainWindow()
     except Exception as exc:
@@ -667,4 +794,8 @@ def main() -> None:
         QMessageBox.critical(None, "起動失敗", f"設定またはデータを読み込めませんでした。\n{exc}")
         raise SystemExit(1) from exc
     window.show()
+    fallback_warning = logging_fallback_notice()
+    if fallback_warning:
+        QTimer.singleShot(0, lambda: QMessageBox.warning(
+            window, "ログ保存先の変更", fallback_warning))
     raise SystemExit(app.exec())

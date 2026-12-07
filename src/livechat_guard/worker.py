@@ -261,6 +261,7 @@ class MonitorThread(QThread):
         page_token = None
         recovery = StreamRecovery()
         connection_no = 0
+        short_eof_streak = 0
         mode = "テストモード・BANなし" if self.config.dry_run else "実制限有効"
         self._logger.info("monitor_stream_start mode=%s", "dry_run" if self.config.dry_run else "live")
         self.status.emit(f"リアルタイム受信に接続中（{mode}）")
@@ -319,8 +320,20 @@ class MonitorThread(QThread):
                 # Do not dump credentials, full requests or comments.
                 self._logger.warning("stream_rpc_error code=%s detail=%s", grpc_code, grpc_detail)
                 if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                    self._fatal("streamList: RESOURCE_EXHAUSTED（クォータまたは頻度制限）。"
-                                f" 詳細: {grpc_detail}。監視を停止しました。")
+                    # gRPC RESOURCE_EXHAUSTED can signal a request RATE limit, not
+                    # necessarily exhausted DAILY quota. A definite daily quota
+                    # error must not trigger another API call.
+                    detail = (exc.details() or "").lower()
+                    if any(term in detail for term in (
+                        "quotaexceeded", "dailylimitexceeded", "daily limit",
+                        "daily quota", "quota exceeded"
+                    )):
+                        self._fatal("streamList: 日次APIクォータ超過のため監視停止: " + grpc_detail)
+                        return
+                    self._logger.warning("stream_rate_limited fallback=rest")
+                    self.notice.emit("streamListの頻度制限を検知したため、REST 120秒間隔へ切り替えます。")
+                    self._run_rest(db, api, detector, started, page_token=page_token,
+                                   fallback=True, initial_delay=120)
                     return
                 if code in (grpc.StatusCode.PERMISSION_DENIED,
                             grpc.StatusCode.UNAUTHENTICATED,
@@ -339,6 +352,30 @@ class MonitorThread(QThread):
             if self._stop_signal.is_set():
                 return
             lifetime = monotonic() - connected_at
+            # Some public streamList clients report EOF after about 5-10s even
+            # while chat delivery works. No comment can be sent by our client to
+            # keep Google's server stream alive. Instead, fall back to quota-safe
+            # polling if repeated *short normal EOFs* suggest this behavior.
+            # Changing nextPageToken alone is NOT evidence that the stream stayed
+            # connected; count every such short EOF, including productive ones.
+            if not rpc_error and lifetime < 25.0:
+                short_eof_streak += 1
+            else:
+                short_eof_streak = 0
+            if short_eof_streak >= 3:
+                self._logger.warning(
+                    "stream_fallback_to_rest short_eof_streak=%d last_duration_s=%.1f "
+                    "responses=%d items=%d resume=%s poll_seconds=%d",
+                    short_eof_streak, lifetime, response_count, item_count,
+                    "yes" if page_token else "no", max(120, self.config.minimum_poll_seconds)
+                )
+                message = ("streamListが短時間で3回終了したため、クォータ保護のため"
+                           "REST定期取得へ自動切替します（120秒以上の間隔）。")
+                self.status.emit(message)
+                self.notice.emit(message)
+                self._run_rest(db, api, detector, started, page_token=page_token,
+                               fallback=True, initial_delay=120)
+                return
             plan = recovery.on_disconnect(now=monotonic(), lifetime=lifetime,
                                           responses=response_count, progress=progressed,
                                           rpc_error=rpc_error)
@@ -359,6 +396,85 @@ class MonitorThread(QThread):
             self._stop_signal.wait(plan.delay_seconds)
         self._logger.info("monitor_stream_stopped")
 
+    def _run_rest(self, db: History, api: YouTubeAPI, detector: StreakDetector,
+                  started: datetime, *, page_token: str | None = None,
+                  fallback: bool = False, initial_delay: float = 0) -> None:
+        """REST polling, also used as a safe fallback after repeated stream EOF.
+
+        Keep the last gRPC nextPageToken where possible; keep original monitor
+        start time so a reconnect cannot mistakenly moderate old messages.
+        """
+        interval_min = max(120, self.config.minimum_poll_seconds) if fallback else self.config.minimum_poll_seconds
+        mode = "自動切替・REST" if fallback else "定期取得・REST"
+        self._logger.info("rest_monitor_start fallback=%s min_interval_s=%d resume=%s",
+                          fallback, interval_min, bool(page_token))
+        if initial_delay:
+            self.status.emit(f"{mode}：{initial_delay:.0f}秒後に取得開始（クォータ保護）")
+            if self._stop_signal.wait(initial_delay):
+                return
+        first_page = True
+        errors = 0
+        invalid_token_recovery = False
+        while not self._stop_signal.is_set():
+            try:
+                response = api.list_messages(self.broadcast["chat_id"], page_token)
+                errors = 0
+                page_token = response.get("nextPageToken") or page_token
+                if first_page:
+                    first_page = False
+                    self.status.emit(f"{mode}で監視中（最短{interval_min}秒間隔、投稿時刻で判定）")
+                items = response.get("items", [])
+                self._logger.info("rest_poll_complete item_count=%d resume=%s",
+                                  len(items), bool(page_token))
+                for raw in items:
+                    if self._stop_signal.is_set():
+                        break
+                    try:
+                        self._handle_message(db, api, detector, raw, started)
+                    except Exception as exc:
+                        self._logger.exception("rest_message_processing_failed")
+                        self.failed.emit(f"メッセージ処理エラー: {safe_error_detail(exc)}")
+                if response.get("offlineAt"):
+                    self._logger.info("rest_offline_at_received")
+                    self.status.emit("配信終了を検知しました。")
+                    return
+                interval = max(int(response.get("pollingIntervalMillis", 5000)) / 1000,
+                               interval_min)
+                if self._stop_signal.wait(interval):
+                    return
+            except Exception as exc:
+                if self._stop_signal.is_set():
+                    return
+                if is_quota_exhausted(exc):
+                    self._fatal(f"クォータ超過のため監視停止: {readable_api_error(exc)}")
+                    return
+                detail = readable_api_error(exc).lower()
+                # A continuation token may have expired while reconnecting;
+                # don't retry the same invalid token indefinitely.
+                if (page_token and not invalid_token_recovery and
+                    ("pagetokeninvalid" in detail or "invalid page token" in detail)):
+                    invalid_token_recovery = True
+                    page_token = None
+                    self._logger.warning("rest_invalid_page_token resetting_token")
+                    self.notice.emit("再開トークンが無効のためリセット。過去の一部コメントを取得できない可能性があります。")
+                    if self._stop_signal.wait(interval_min):
+                        return
+                    continue
+                errors += 1
+                self._logger.warning("rest_poll_error attempt=%d detail=%s",
+                                     errors, safe_error_detail(exc))
+                if errors >= 5:
+                    self._fatal(f"API接続に連続失敗したため停止: {readable_api_error(exc)}")
+                    return
+                delay = (min(60 * (2 ** (errors - 1)), 300) if is_rate_limited(exc)
+                         else min(2 ** errors * 5, 60))
+                # On automatic fallback do not retry faster than polling interval.
+                if fallback:
+                    delay = max(delay, interval_min)
+                self.notice.emit(f"REST通信エラー（再試行 {errors}/5・{delay}秒後）: {safe_error_detail(exc)}")
+                if self._stop_signal.wait(delay):
+                    return
+
     def run(self) -> None:
         db = None
         try:
@@ -376,44 +492,7 @@ class MonitorThread(QThread):
                 self.status.emit("監視停止（エラー詳細はログ・イベントを参照）" if self._fatal_error
                                  else "監視停止")
                 return
-            page_token = None
-            first_page = True
-            errors = 0
-            while not self._stop_signal.is_set():
-                try:
-                    response = api.list_messages(chat_id, page_token)
-                    errors = 0
-                    page_token = response.get("nextPageToken", page_token)
-                    if first_page:
-                        first_page = False
-                        mode = "テストモード・BANなし" if self.config.dry_run else "実制限有効"
-                        self.status.emit(f"定期取得で監視中（{mode}）：投稿時刻で過去のコメントを除外")
-                    for raw in response.get("items", []):
-                        if self._stop_signal.is_set():
-                            break
-                        try:
-                            self._handle_message(db, api, detector, raw, started)
-                        except Exception as exc:
-                            self.failed.emit(f"メッセージ処理エラー: {exc}")
-                    if response.get("offlineAt"):
-                        self.status.emit("配信が終了しました。")
-                        break
-                    # Never poll more often than YouTube's requested interval.
-                    interval = max(int(response.get("pollingIntervalMillis", 5000)) / 1000,
-                                   self.config.minimum_poll_seconds)
-                    self._stop_signal.wait(interval)
-                except Exception as exc:
-                    if is_quota_exhausted(exc):
-                        self._fatal(f"クォータ超過のため監視停止: {readable_api_error(exc)}")
-                        break
-                    errors += 1
-                    if errors >= 5:
-                        self._fatal(f"API接続に連続失敗したため停止: {readable_api_error(exc)}")
-                        break
-                    self._logger.warning("rest_poll_retry attempt=%d %s", errors, safe_error_detail(exc))
-                    self.notice.emit(f"REST通信エラー（再試行 {errors}/5）: {readable_api_error(exc)}")
-                    cooldown = min(60 * (2 ** (errors - 1)), 300) if is_rate_limited(exc) else min(2 ** errors * 5, 60)
-                    self._stop_signal.wait(cooldown)
+            self._run_rest(db, api, detector, started)
             self.status.emit("監視停止（エラー詳細はログ・イベントを参照）" if self._fatal_error
                              else "監視停止")
         except Exception as exc:

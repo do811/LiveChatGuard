@@ -13,7 +13,7 @@ for %%A in (%*) do (
     if /I "%%~A"=="onefile" set "LCG_ONEFILE=1"
     if /I "%%~A"=="debug" set "LCG_CONSOLE=1"
 )
-set "RELEASE_VERSION=0.5.0"
+set "RELEASE_VERSION=0.6.0"
 set "PY=%CD%\.venv\Scripts\python.exe"
 if not exist "%PY%" (
     echo [ERROR] Missing .venv\Scripts\python.exe
